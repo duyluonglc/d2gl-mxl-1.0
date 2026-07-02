@@ -130,14 +130,6 @@ glm::ivec2 MotionPrediction::getGlobalOffsetPerspective()
 	return { 0, 0 };
 }
 
-glm::ivec2 MotionPrediction::getAltItemsTextOffset()
-{
-	if (isAvailable())
-		return m_global_offset;
-
-	return { 0, 0 };
-}
-
 glm::ivec2 MotionPrediction::getUnitOffset(uint32_t type_id)
 {
 	if (isActive())
@@ -287,7 +279,7 @@ void MotionPrediction::unitHoverTextMotion()
 
 void MotionPrediction::altItemsTextMotion()
 {
-	if (!m_active || App.hd_text.active || !d2::alt_item_pos)
+	if (!m_active || !d2::alt_item_pos)
 		return;
 
 	static int* x1 = nullptr;
