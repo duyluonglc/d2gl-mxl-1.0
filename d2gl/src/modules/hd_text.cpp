@@ -447,6 +447,11 @@ bool HDText::drawRectangledText(const wchar_t* str, int x, int y, uint32_t rect_
 	// rectColor = 0, rectTransparency = 2, dwColor = 0   stats panel popup
 	// rectColor = 0, rectTransparency = 1, dwColor = 0   alt item
 	// rectColor = 140, rectTransparency = 5, dwColor = 0   alt item hovered
+	if (rect_transparency == 1 || rect_transparency == 5) {
+		const auto offset = modules::MotionPrediction::Instance().getAltItemsTextOffset();
+		x -= offset.x;
+		y -= offset.y;
+	}
 
 	float font_size;
 	int line_count = 0;
