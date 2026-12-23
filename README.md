@@ -9,7 +9,7 @@ Please don't just say it crashes. I can't do anything without additional informa
 If you want to report bug or crash please include details about your system (OS, hardware), what you doing when crash occured, are other mods included (like plugy, basemod etc), is crashing on both wrappers (glide, ddraw).  
 Also run game.exe with `-3dfx -log` it will create `d2gl.log` and attach this along with diablo2's log file like this `D2230410.txt`. It helps investigation.
 
-## MXL 1.0.6 (local build)
+## MXL 1.0.7
 
 Based on [GavinK88/d2gl-mxl-1.0](https://github.com/GavinK88/d2gl-mxl-1.0) 1.0.5, with:
 
@@ -23,7 +23,9 @@ Based on [GavinK88/d2gl-mxl-1.0](https://github.com/GavinK88/d2gl-mxl-1.0) 1.0.5
 - [metalgrid/d2gl-mxl-1.0](https://github.com/metalgrid/d2gl-mxl-1.0): item names (Alt) follow motion prediction with HD text on.
 - The FPS counter is drawn after the whole UI. In MXL it sits on the control panel, which now hides HD text drawn before it.
 
-The panel and rectangle fixes apply to the Glide renderer (`-3dfx`); DDraw keeps the old behaviour.
+- 1.0.7: the same fixes work with DDraw. There the black backgrounds d2gl used to draw again over the game (the loot filter rule editor's among them) are left to the game, which draws them in order, and they hide the HD text under them.
+
+The fixes work with both renderers, Glide (`-3dfx`, the MXL launcher's default) and DDraw. With DDraw these backgrounds keep the game's own look instead of d2gl's.
 Built with Visual Studio 2022 Build Tools: `msbuild d2gl.sln /p:Configuration=Release /p:Platform=x86`, output in `bin\Release`.
 
 ## Features

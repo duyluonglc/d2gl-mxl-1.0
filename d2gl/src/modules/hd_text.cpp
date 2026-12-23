@@ -645,6 +645,13 @@ bool HDText::restyleSolidRect(int left, int top, int width, int height, uint32_t
 
 	const bool bordered = (draw_mode == 1 && top == App.game.size.y - 103 && height == 47); // message input bg
 
+	// DDraw has no game vertex stream to put the fill in (pushFlatQuad below), and drawing it in the
+	// module pass would cover whatever the game draws on it afterwards (the switches and buttons of
+	// Median XL's loot filter rule editor). Leave it to the game, which draws it into its own frame
+	// in order; drawSolidRect then registers it so the HD text it covers is hidden as well.
+	if (!ISGLIDE3X() && !bordered)
+		return false;
+
 	// A flat fill gains nothing from the HD (module) pass, and that pass is composited after the
 	// whole game frame is resolved, so anything the game or a third-party overlay draws on top of
 	// this background afterwards would end up underneath it. Emit it into the game vertex stream
