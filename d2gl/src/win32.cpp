@@ -67,13 +67,51 @@ int WINAPI ShowCursor(BOOL bShow)
 	return bShow ? 1 : -1;
 }
 
+// The game moves the cursor itself (a side panel opening or closing shifts it by a quarter of the
+// screen), and the move comes back as a WM_MOUSEMOVE. The two mappings below are exact inverses in
+// integer arithmetic so that trip lands on the game pixel it started from: with any rounding error
+// the cursor creeps a pixel each time.
+static int clientToGameAxis(int client, int offset, uint32_t viewport, uint32_t game)
+{
+	if (!viewport)
+		return 0;
+
+	const int64_t pos = glm::max(client - offset, 0);
+	return (int)glm::min<int64_t>(pos * game / viewport, game);
+}
+
+// The first client pixel that clientToGameAxis maps to `pos`. When the viewport is smaller than the
+// game no client pixel may map to `pos`, but a second round trip then stays where the first ended.
+static int gameToClientAxis(int pos, int offset, uint32_t viewport, uint32_t game)
+{
+	if (!game)
+		return offset;
+
+	const int64_t clamped = glm::max(pos, 0);
+	return offset + (int)((clamped * viewport + game - 1) / game);
+}
+
+static glm::ivec2 clientToGame(int x, int y)
+{
+	return {
+		clientToGameAxis(x, App.viewport.offset.x, App.viewport.size.x, App.game.size.x),
+		clientToGameAxis(y, App.viewport.offset.y, App.viewport.size.y, App.game.size.y),
+	};
+}
+
+static glm::ivec2 gameToClient(int x, int y)
+{
+	return {
+		glm::min(gameToClientAxis(x, App.viewport.offset.x, App.viewport.size.x, App.game.size.x), (int)App.window.size.x),
+		glm::min(gameToClientAxis(y, App.viewport.offset.y, App.viewport.size.y, App.game.size.y), (int)App.window.size.y),
+	};
+}
+
 BOOL WINAPI SetCursorPos(int X, int Y)
 {
-	trace("locked: %d", App.cursor.locked);
 	if (App.hwnd && App.cursor.locked) {
-		POINT pt = { (LONG)((float)X * App.cursor.scale.x), (LONG)((float)Y * App.cursor.scale.y) };
-		pt.x += App.viewport.offset.x;
-		pt.y += App.viewport.offset.y;
+		const glm::ivec2 client = gameToClient(X, Y);
+		POINT pt = { client.x, client.y };
 
 		return BOOL(ClientToScreen(App.hwnd, &pt) && SetCursorPos_Og(pt.x, pt.y));
 	}
@@ -92,14 +130,8 @@ BOOL WINAPI SetWindowPos(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, 
 LRESULT WINAPI SendMessageA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
 	if (App.hwnd == hWnd && Msg == WM_MOUSEMOVE) {
-		int x = GET_X_LPARAM(lParam);
-		int y = GET_Y_LPARAM(lParam);
-
-		x = glm::max((int)glm::round((x + App.viewport.offset.x * App.cursor.unscale.x) * App.cursor.scale.x), 0);
-		y = glm::max((int)glm::round((y + App.viewport.offset.y * App.cursor.unscale.y) * App.cursor.scale.y), 0);
-		x = glm::min(x, (int)App.window.size.x);
-		y = glm::min(y, (int)App.window.size.y);
-		lParam = MAKELPARAM(x, y);
+		const glm::ivec2 client = gameToClient(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+		lParam = MAKELPARAM(client.x, client.y);
 	}
 	return SendMessageA_Og(hWnd, Msg, wParam, lParam);
 }
@@ -112,6 +144,71 @@ int WINAPI DrawTextA(HDC hdc, LPCSTR lpchText, int cchText, LPRECT lprc, UINT fo
 COLORREF WINAPI GetPixel(HDC hdc, int x, int y)
 {
 	return 0;
+}
+
+// The game acts on a button release, so a WM_*BUTTONUP without a matching press it has seen
+// registers as a fresh click at the cursor's current position. Track which presses were actually
+// forwarded so an unmatched release is dropped instead of rewriting the player's last command.
+static uint32_t held_buttons = 0;
+
+static uint32_t mouseButtonBit(UINT uMsg)
+{
+	switch (uMsg) {
+		case WM_LBUTTONDOWN:
+		case WM_LBUTTONDBLCLK:
+		case WM_LBUTTONUP: return 0x1;
+		case WM_RBUTTONDOWN:
+		case WM_RBUTTONDBLCLK:
+		case WM_RBUTTONUP: return 0x2;
+		case WM_MBUTTONDOWN:
+		case WM_MBUTTONDBLCLK:
+		case WM_MBUTTONUP: return 0x4;
+	}
+	return 0;
+}
+
+static bool isMouseButtonUp(UINT uMsg)
+{
+	return uMsg == WM_LBUTTONUP || uMsg == WM_RBUTTONUP || uMsg == WM_MBUTTONUP;
+}
+
+// Returns false when the message must not reach the game.
+static bool trackMouseButton(UINT uMsg)
+{
+	const uint32_t bit = mouseButtonBit(uMsg);
+	if (!bit)
+		return true;
+
+	if (isMouseButtonUp(uMsg)) {
+		if (!(held_buttons & bit))
+			return false;
+
+		held_buttons &= ~bit;
+	} else
+		held_buttons |= bit;
+
+	return true;
+}
+
+// Focus loss would leave the game holding any pressed button, so release what it has seen.
+static void releaseHeldButtons(HWND hWnd)
+{
+	if (!held_buttons)
+		return;
+
+	const glm::ivec2 game_pos = d2::getCursorPos();
+	const glm::ivec2 client = gameToClient(game_pos.x, game_pos.y);
+	const LPARAM xy = MAKELPARAM(client.x, client.y);
+
+	if (held_buttons & 0x1)
+		SendMessage(hWnd, WM_LBUTTONUP, 0, xy);
+	if (held_buttons & 0x2)
+		SendMessage(hWnd, WM_RBUTTONUP, 0, xy);
+	if (held_buttons & 0x4)
+		SendMessage(hWnd, WM_MBUTTONUP, 0, xy);
+
+	// A release the menu swallows never reaches trackMouseButton.
+	held_buttons = 0;
 }
 
 LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
@@ -190,14 +287,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 				if (App.window.fullscreen && App.window.auto_minimize)
 					PostMessage(hWnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
 
-				auto cursor_pos = d2::getCursorPos();
-				cursor_pos.x = glm::max((int)glm::round((cursor_pos.x + App.viewport.offset.x * App.cursor.unscale.x) * App.cursor.scale.x), 0);
-				cursor_pos.y = glm::max((int)glm::round((cursor_pos.y + App.viewport.offset.y * App.cursor.unscale.y) * App.cursor.scale.y), 0);
-				cursor_pos.x = glm::min(cursor_pos.x, (int)App.window.size.x);
-				cursor_pos.y = glm::min(cursor_pos.y, (int)App.window.size.y);
-				LPARAM xy = MAKELPARAM(cursor_pos.x, cursor_pos.y);
-				SendMessage(hWnd, WM_LBUTTONUP, 0, xy);
-				SendMessage(hWnd, WM_RBUTTONUP, 0, xy);
+				releaseHeldButtons(hWnd);
 
 				setCursorUnlock();
 			}
@@ -302,15 +392,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 			if (!App.cursor.unlock && !App.cursor.locked)
 				return 0;
 
-			int x = GET_X_LPARAM(lParam);
-			int y = GET_Y_LPARAM(lParam);
+			const glm::ivec2 game_pos = clientToGame(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
 
-			x = (int)((float)glm::max(x - App.viewport.offset.x, 0) * App.cursor.unscale.x);
-			y = (int)((float)glm::max(y - App.viewport.offset.y, 0) * App.cursor.unscale.y);
-			x = glm::min(x, (int)App.game.size.x);
-			y = glm::min(y, (int)App.game.size.y);
+			if (!trackMouseButton(uMsg))
+				return 0;
 
-			lParam = MAKELPARAM(x, y);
+			lParam = MAKELPARAM(game_pos.x, game_pos.y);
 
 			modules::HDCursor::Instance().mouseProc(uMsg);
 			break;
@@ -348,6 +435,14 @@ void setWindow(HWND hwnd)
 	App.window.style |= WS_OVERLAPPEDWINDOW & ~(WS_SIZEBOX | WS_MAXIMIZEBOX);
 }
 
+DWORD getWindowStyle()
+{
+	if (App.window.borderless)
+		return (App.window.style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP;
+
+	return App.window.style;
+}
+
 void setWindowRect()
 {
 	HMONITOR monitor = MonitorFromWindow(App.hwnd, MONITOR_DEFAULTTONEAREST);
@@ -372,19 +467,20 @@ void setWindowRect()
 		y = (y > wr.top + screen_h - 50) ? wr.top + screen_h - 50 : y;
 		wr = { x, y, (LONG)App.window.size.x + x, (LONG)App.window.size.y + y };
 
-		SetWindowLong(App.hwnd, GWL_STYLE, App.window.style);
+		const DWORD style = getWindowStyle();
+		SetWindowLong(App.hwnd, GWL_STYLE, style);
 
 		RECT wr_test = { 0 };
-		AdjustWindowRect(&wr_test, App.window.style, FALSE);
+		AdjustWindowRect(&wr_test, style, FALSE);
 
 		wr.left -= wr_test.left;
 		wr.right -= wr_test.left;
 		wr.top -= wr_test.top;
 		wr.bottom -= wr_test.top;
 
-		AdjustWindowRect(&wr, App.window.style, FALSE);
-		SetWindowPos_Og(App.hwnd, HWND_NOTOPMOST, wr.left, wr.top, (wr.right - wr.left), (wr.bottom - wr.top), SWP_SHOWWINDOW);
-		trace_log("Switched to windowed mode: %d x %d", App.window.size.x, App.window.size.y);
+		AdjustWindowRect(&wr, style, FALSE);
+		SetWindowPos_Og(App.hwnd, HWND_NOTOPMOST, wr.left, wr.top, (wr.right - wr.left), (wr.bottom - wr.top), SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+		trace_log("Switched to %s windowed mode: %d x %d", (App.window.borderless ? "borderless" : "bordered"), App.window.size.x, App.window.size.y);
 	} else {
 		SetWindowLong(App.hwnd, GWL_STYLE, App.window.style & ~WS_OVERLAPPEDWINDOW);
 		App.window.size = { screen_w, screen_h };
@@ -414,34 +510,82 @@ void setWindowMetrics()
 	App.game.tex_size.y = App.game.size.y <=  512 ?  512 : App.game.size.y <= 1024 ? 1024 : App.game.size.y <= 2048 ? 2048 : App.game.size.y <= 4096 ? 4096 : App.game.size.y;
 	App.game.tex_scale = glm::vec2((float)App.game.size.x / App.game.tex_size.x, (float)App.game.size.y / App.game.tex_size.y);
 	// clang-format off
+}
 
-	App.cursor.scale = { (float)App.viewport.size.x / App.game.size.x, (float)App.viewport.size.y / App.game.size.y };
-	App.cursor.unscale = { (float)App.game.size.x / App.viewport.size.x, (float)App.game.size.y / App.viewport.size.y };
+static bool isForegroundWindow()
+{
+	const HWND foreground = GetForegroundWindow();
+	return foreground && (foreground == App.hwnd || foreground == GetAncestor(App.hwnd, GA_ROOT));
+}
+
+static RECT getCursorClipRect()
+{
+	RECT rc = { App.viewport.offset.x, App.viewport.offset.y, (int)App.viewport.size.x + App.viewport.offset.x, (int)App.viewport.size.y + App.viewport.offset.y };
+	MapWindowPoints(App.hwnd, NULL, (LPPOINT)&rc, 2);
+	return rc;
+}
+
+// ClipCursor fails unless we own the foreground window, which WM_ACTIVATE does not guarantee.
+static void applyCursorClip()
+{
+	if (!isForegroundWindow())
+		return;
+
+	const RECT rc = getCursorClipRect();
+	App.cursor.clipped = ClipCursor(&rc) != FALSE;
+}
+
+static void releaseCursorClip()
+{
+	if (App.cursor.clipped) {
+		ClipCursor(NULL);
+		App.cursor.clipped = false;
+	}
 }
 
 void setCursorLock()
 {
-	if (!App.cursor.locked) {
-		if (!App.cursor.unlock) {
-			RECT rc = { App.viewport.offset.x, App.viewport.offset.y, (int)App.viewport.size.x + App.viewport.offset.x, (int)App.viewport.size.y + App.viewport.offset.y };
-			MapWindowPoints(App.hwnd, NULL, (LPPOINT)&rc, 2);
-			ClipCursor(&rc);
-		}
+	if (App.cursor.locked)
+		return;
 
-		while(ShowCursor_Og(false) >= 0);
-		App.cursor.locked = true;
-	}
+	if (!App.cursor.unlock)
+		applyCursorClip();
+
+	while(ShowCursor_Og(false) >= 0);
+	App.cursor.locked = true;
 }
 
 void setCursorUnlock()
 {
 	if (App.cursor.locked) {
-		if (!App.cursor.unlock)
-			ClipCursor(NULL);
-		
+		releaseCursorClip();
+
 		while(ShowCursor_Og(true) <= 0);
 		App.cursor.locked = false;
 	}
+}
+
+// The clip rect is global state with no change notification: the system, other processes and
+// window moves can all invalidate it, so re-assert rather than chase every such event.
+void checkCursorLock()
+{
+	if (!App.cursor.locked || App.cursor.unlock) {
+		releaseCursorClip();
+		return;
+	}
+
+	// Never grab the cursor back while another window has the foreground; that is WM_ACTIVATE's job.
+	if (!isForegroundWindow()) {
+		App.cursor.clipped = false;
+		return;
+	}
+
+	const RECT want = getCursorClipRect();
+	RECT current = { 0 };
+	if (App.cursor.clipped && GetClipCursor(&current) && EqualRect(&current, &want))
+		return;
+
+	applyCursorClip();
 }
 
 void windowResize()

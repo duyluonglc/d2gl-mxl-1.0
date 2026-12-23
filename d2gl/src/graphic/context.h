@@ -23,6 +23,7 @@
 
 #include "command_buffer.h"
 #include "frame_buffer.h"
+#include "mod_coverage.h"
 #include "object.h"
 #include "pipeline.h"
 #include "texture.h"
@@ -124,6 +125,8 @@ class Context {
 	Vertices<VertexMod, MAX_VERTICES_MOD, MAX_FRAME_LATENCY> m_vertices_mod;
 	Vertices<VertexMod, MAX_VERTICES_MOD, 1> m_vertices_late;
 	VertexParams m_vertex_params;
+	Occluders m_occluders;
+	ModCoverage m_mod_coverage;
 
 	FrameMetrics m_frame;
 	LimiterMetrics m_limiter;
@@ -142,6 +145,7 @@ class Context {
 	std::unique_ptr<Pipeline> m_postfx_pipeline;
 	std::unique_ptr<Pipeline> m_fxaa_compute_pipeline;
 
+	std::unique_ptr<UniformBuffer> m_occluder_ubo;
 	std::unique_ptr<Pipeline> m_mod_pipeline;
 	int m_current_shader = -1;
 
@@ -186,12 +190,15 @@ public:
 	inline void bindPipeline(const std::unique_ptr<Pipeline>& pipeline, uint32_t index = 0) { pipeline->bind(index); }
 
 	void pushVertex(const GlideVertex* vertex, glm::vec2 fix = { 0.0f, 0.0f }, glm::ivec2 offset = { 0, 0 });
+	bool pushFlatQuad(glm::vec2 pos, glm::vec2 size, uint32_t color);
 	void flushVertices();
 	void drawQuad(int8_t flag_x = 0, int8_t flag_y = 0, int16_t tex_id = 0);
 
 	inline void toggleDelayPush(bool delay) { m_delay_push = delay; }
 	void pushObject(const std::unique_ptr<Object>& object);
 	void appendDelayedObjects();
+	void addOccluder(glm::vec2 pos, glm::vec2 size, uint8_t alpha);
+	void addPanelOccluders();
 
 	inline void setVertexColor(uint32_t color) { m_vertex_params.color = color; }
 	inline void setVertexTexShift(uint8_t shift) { m_vertex_params.tex_shift = shift; }

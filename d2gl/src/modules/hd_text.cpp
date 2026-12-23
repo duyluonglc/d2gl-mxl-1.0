@@ -132,6 +132,7 @@ HDText::HDText()
 void HDText::reset()
 {
 	m_masking = false;
+	m_framed_text.pending = false;
 	m_map_text_line = 1;
 	m_is_player_dead = d2::isUnitDead(d2::getPlayerUnit());
 }
@@ -320,13 +321,46 @@ bool HDText::drawFramedText(const wchar_t* str, int x, int y, uint32_t color, ui
 		}
 	}
 
+	// The game's own drawFramedText keeps the last text it is given and draws it when D2Win
+	// flushes it, on top of every panel drawn in between, the control panel included. Drawing it
+	// here instead would put the panels the game draws after this call over it.
+	m_framed_text.str = str;
+	m_framed_text.pos = { x, y };
+	m_framed_text.color = color;
+	m_framed_text.centered = centered;
+	m_framed_text.text_height = m_last_text_height;
+	m_framed_text.is_item = unit && unit->dwType == d2::UnitType::Item;
+	m_framed_text.pending = true;
+
+	return true;
+}
+
+// Runs when D2Win flushes its framed text, and again as the cursor is drawn, for text given after
+// the flush or on a version with no flush hook.
+void HDText::flushFramedText()
+{
+	if (!m_framed_text.pending)
+		return;
+
+	m_framed_text.pending = false;
+	if (isActive())
+		drawFramedBox(m_framed_text);
+}
+
+void HDText::drawFramedBox(const FramedText& text)
+{
+	const wchar_t* str = text.str.c_str();
+	const int x = text.pos.x;
+	const int y = text.pos.y;
+	const uint32_t centered = text.centered;
+
 	float font_size;
 	int line_count = 0;
 	auto font = getFont(1);
-	const auto text_color = g_text_colors.at(getColor(color));
+	const auto text_color = g_text_colors.at(getColor(text.color));
 	glm::vec2 pos, padding, box_size, size;
 
-	if (unit && unit->dwType == d2::UnitType::Item) {
+	if (text.is_item) {
 		font = getFont(16);
 		size = font->getTextSize(str);
 		line_count = font->getLineCount();
@@ -368,13 +402,13 @@ bool HDText::drawFramedText(const wchar_t* str, int x, int y, uint32_t color, ui
 				case d2::ItemQuality::Magic: border_color = 0x1D1D31DD; break;
 			}
 
-			pos.y = mid_y > cursor_y ? (float)(y - m_last_text_height) + 3.0f : (float)y - box_size.y;
+			pos.y = mid_y > cursor_y ? (float)(y - text.text_height) + 3.0f : (float)y - box_size.y;
 			m_object_bg->setColor(border_color, 2);
 		} else {
 			//mxl getSelectedItem is unused
 			// TODO: center skill hover text
 			if (line_count > 2)
-				pos.y = mid_y > cursor_y ? (float)(y - m_last_text_height) : (float)y - box_size.y;
+				pos.y = mid_y > cursor_y ? (float)(y - text.text_height) : (float)y - box_size.y;
 			m_object_bg->setColor(m_border_color, 2);
 		}
 	}
@@ -392,7 +426,6 @@ bool HDText::drawFramedText(const wchar_t* str, int x, int y, uint32_t color, ui
 	else if (pos.y < margin)
 		pos.y = margin;
 
-	App.context->toggleDelayPush(true);
 	m_object_bg->setPosition(pos);
 	m_object_bg->setSize(box_size);
 	m_object_bg->setColor(m_bg_color, 1);
@@ -404,9 +437,6 @@ bool HDText::drawFramedText(const wchar_t* str, int x, int y, uint32_t color, ui
 	font->setMasking(false);
 	font->setAlign(TextAlign::Center);
 	font->drawText(str, pos + padding, text_color, true);
-	App.context->toggleDelayPush(false);
-
-	return true;
 }
 
 bool HDText::drawRectangledText(const wchar_t* str, int x, int y, uint32_t rect_transparency, uint32_t color)
@@ -476,13 +506,67 @@ bool HDText::drawRectangledText(const wchar_t* str, int x, int y, uint32_t rect_
 	return true;
 }
 
+// The black fills d2gl restyles, as a colour with the opacity the draw mode asks for.
+static uint32_t solidRectColor(int draw_mode)
+{
+	switch (draw_mode) {
+		case 0: return 0x00000066;
+		case 1: return 0x00000099;
+		case 2: return 0x000000CC;
+		case 3: return 0x000000DD;
+	}
+	return 0x000000FF;
+}
+
+// How opaque the game's own renderer fills a solid rectangle, whatever its colour. D2Glide blends
+// draw modes 0 to 2 at a quarter, a half and three quarters and fills solid in every other mode;
+// D2DDraw blends only modes 1 and 2.
+static uint8_t gameRectAlpha(int draw_mode)
+{
+	switch (draw_mode) {
+		case 0: return ISGLIDE3X() ? 0x40 : 0xFF;
+		case 1: return 0x80;
+		case 2: return 0xC0;
+	}
+	return 0xFF;
+}
+
 bool HDText::drawSolidRect(int left, int top, int right, int bottom, uint32_t color, int draw_mode)
 {
-	if (App.game.screen != GameScreen::InGame || !isActive())
+	if (!isActive())
 		return false;
 
 	const int width = right - left;
 	const int height = bottom - top;
+
+	if (restyleSolidRect(left, top, width, height, color, draw_mode))
+		return true;
+
+	occludeGameRect(left, top, width, height, draw_mode);
+	return false;
+}
+
+// Every bit of HD text goes through the module pass, which is composited after the whole game
+// frame is resolved, while a rectangle left to the game's renderer lands in the game stream
+// underneath: a tooltip or an open list a third-party overlay fills in a colour of its own, a
+// panel on the menus, a scrim over the screen. Registering it lets the module shader attenuate
+// the text submitted before it by the rectangle's own opacity.
+void HDText::occludeGameRect(int left, int top, int width, int height, int draw_mode)
+{
+	// With the minimap up and the automap off, this stage is drawn into the minimap alone, so the
+	// rectangle is not on screen where it was asked for.
+	if (App.game.draw_stage == DrawStage::Map && modules::MiniMap::Instance().isActive() && !*d2::automap_on)
+		return;
+
+	App.context->addOccluder({ (float)left, (float)top }, { (float)width, (float)height }, gameRectAlpha(draw_mode));
+}
+
+// Draws the black rectangles d2gl has a look of its own for, and swallows the ones it draws
+// something else in place of. False leaves the rectangle to the game's renderer.
+bool HDText::restyleSolidRect(int left, int top, int width, int height, uint32_t color, int draw_mode)
+{
+	if (App.game.screen != GameScreen::InGame)
+		return false;
 
 	if (d2::is_unit_hovered) {
 		const auto unit = d2::getSelectedUnit();
@@ -545,13 +629,13 @@ bool HDText::drawSolidRect(int left, int top, int right, int bottom, uint32_t co
 	if (draw_mode == 1 && height == 16 && (left == 11 || left == 10 || (*d2::screen_shift == SCREENPANEL_LEFT && left == App.game.size.x / 2 + 10))) // message bg
 		return true;
 
-	uint32_t bg_color = 0x000000FF;
-	switch (draw_mode) {
-		case 0: bg_color = 0x00000066; break;
-		case 1: bg_color = 0x00000099; break;
-		case 2: bg_color = 0x000000CC; break;
-		case 3: bg_color = 0x000000DD; break;
-	}
+	// Only restyle the draw modes below. D2's DrawMode enum ends at 7 (DRAWMODE_HIGHLIGHT), and
+	// anything above 8 is not a mode any known caller uses. Those and 6 are left to the game,
+	// which fills a rectangle solid in every mode past 2.
+	if (draw_mode == 6 || draw_mode > 8)
+		return false;
+
+	const uint32_t bg_color = solidRectColor(draw_mode);
 	// draw_mode == 1 : NPC/Hire/Talk dialog bg & Key binding bg & option slider bg && BH settings btn/panel bg & message input bg & shrine text bg && message panel bg & message bg
 	// draw_mode == 2 : PD2 buff timer bg & stat panel popup(hit chance) bg & small button label
 	// draw_mode == 4 : PD2 stat panel bg
@@ -560,11 +644,26 @@ bool HDText::drawSolidRect(int left, int top, int right, int bottom, uint32_t co
 	// draw_mode == 7 : BH setting tab bg
 	// draw_mode == 8 : BH setting checkbox bg
 
+	const bool bordered = (draw_mode == 1 && top == App.game.size.y - 103 && height == 47); // message input bg
+
+	// A flat fill gains nothing from the HD (module) pass, and that pass is composited after the
+	// whole game frame is resolved, so anything the game or a third-party overlay draws on top of
+	// this background afterwards would end up underneath it. Emit it into the game vertex stream
+	// instead, where submission order is preserved. Only the bordered/gradient variant needs the
+	// module shader, and nothing is drawn over that one.
+	if (!bordered && App.context->pushFlatQuad({ (float)left, (float)top }, { (float)width, (float)height }, bg_color)) {
+		// The panel now sits in the game pass, below everything the module pass draws. Register it
+		// so module content submitted before it is attenuated by the panel's opacity instead of
+		// floating on top of it.
+		App.context->addOccluder({ (float)left, (float)top }, { (float)width, (float)height }, bg_color & 0xFF);
+		return true;
+	}
+
 	m_object_bg->setPosition({ (float)left, (float)top });
 	m_object_bg->setSize({ (float)width, (float)height });
 	m_object_bg->setColor(bg_color, 1);
 
-	if (draw_mode == 1 && top == App.game.size.y - 103 && height == 47) { // message input bg
+	if (bordered) {
 		m_object_bg->setColor(m_border_color, 2);
 		m_object_bg->setFlags(2, 4);
 		m_object_bg->setExtra({ (float)width, (float)height });
@@ -919,7 +1018,12 @@ void HDText::drawMonsterHealthBar(d2::UnitAny* unit)
 
 	const auto hp = d2::getUnitStat(unit, STAT_HP);
 	const auto max_hp = d2::getUnitStat(unit, STAT_MAXHP);
-	const auto type = d2::getMonsterType(unit);
+
+	if (hp == 0) {
+		static wchar_t corpse_str[80] = { 0 };
+		_snwprintf_s(corpse_str, _TRUNCATE, L"%s Corpse", name);
+		name = corpse_str;
+	}
 
 	const auto font = getFont(1);
 	font->setShadow(2);
@@ -954,15 +1058,7 @@ void HDText::drawMonsterHealthBar(d2::UnitAny* unit)
 		App.context->pushObject(m_object_bg);
 	}
 
-	wchar_t text_color = L'\x30';
-	if (type == d2::MonsterType::Boss || type == d2::MonsterType::SuperUnique)
-		text_color = L'\x34';
-	else if (type == d2::MonsterType::Champion)
-		text_color = L'\x33';
-	else
-		text_color = getColor(m_hovered_unit.color);
-	if (hp == 0)
-		text_color = L'\x31';
+	const auto text_color = getColor(d2::getMonsterNameColor(unit, m_hovered_unit.color));
 
 	glm::vec2 text_pos = { center - text_size.x / 2, bar_pos.y + 15.8f };
 	font->drawText(name, text_pos, g_text_colors.at(text_color));

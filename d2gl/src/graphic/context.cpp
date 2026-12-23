@@ -1,4 +1,4 @@
-﻿/*
+/*
 	D2GL: Diablo 2 LoD Glide/DDraw to OpenGL Wrapper.
 	Copyright (C) 2023  Bayaraa
 
@@ -197,10 +197,15 @@ Context::Context()
 		m_fxaa_compute_pipeline = Context::createPipeline(fxaa_pipeline_ci);
 	}
 
+	UniformBufferCreateInfo occluder_ubo_ci;
+	occluder_ubo_ci.variables = { { "slots", sizeof(Occluders::Slots) } };
+	m_occluder_ubo = Context::createUniformBuffer(occluder_ubo_ci);
+
 	PipelineCreateInfo mod_pipeline_ci = { "module" };
 	mod_pipeline_ci.shader = g_shader_mod;
 	mod_pipeline_ci.attachment_blends = { { BlendType::SAlpha_OneMinusSAlpha } };
 	mod_pipeline_ci.bindings = {
+		{ BindingType::UniformBuffer, "ubo_Occluders", m_occluder_ubo->getBinding() },
 		{ BindingType::Texture, "u_CursorTexture", TEXTURE_SLOT_CURSOR },
 		{ BindingType::Texture, "u_FontTexture", TEXTURE_SLOT_FONTS },
 	};
@@ -515,6 +520,9 @@ void Context::renderThread(void* context)
 			glBufferSubData(GL_ARRAY_BUFFER, 0, cmd->m_vertex_mod_count * sizeof(VertexMod), ctx->m_vertices_mod.data[frame_index].data());
 
 			ctx->bindPipeline(ctx->m_mod_pipeline);
+			ctx->m_mod_pipeline->setUniform1i("u_OccluderCount", cmd->m_occluders.count);
+			if (cmd->m_occluders.count)
+				ctx->m_occluder_ubo->updateData("slots", &cmd->m_occluders.slots);
 			if (cmd->m_hd_text_mask.active) {
 				ctx->m_mod_pipeline->setUniformVec4f("u_TextMask", cmd->m_hd_text_mask.metrics);
 				ctx->m_mod_pipeline->setUniform1i("u_IsMasking", cmd->m_hd_text_mask.masking);
@@ -675,6 +683,8 @@ void Context::onStageChange()
 				*d2::automap_on = 1;
 			}
 
+			addPanelOccluders();
+			modules::HDText::drawFpsCounter();
 			if (ISGLIDE3X() && (App.bloom.active || App.lut.selected) && *d2::screen_shift != SCREENPANEL_BOTH) {
 				flushVertices();
 				m_command_buffer[m_frame_index].pushCommand(CommandType::PreFx, m_current_blend_index);
@@ -707,7 +717,6 @@ void Context::onStageChange()
 				*d2::automap_on = d2::automapenabled;
 			}
 			modules::HDText::Instance().drawEntryText();
-			modules::HDText::drawFpsCounter();
 			break;
 		case DrawStage::CursorItem:
 			flushVertices();
@@ -720,6 +729,7 @@ void Context::onStageChange()
 			flushVertices();
 			setVertexFlagW(10);
 			appendDelayedObjects();
+			modules::HDText::Instance().flushFramedText();
 			modules::HDCursor::Instance().draw();
 			break;
 	}
@@ -748,6 +758,9 @@ void Context::beginFrame()
 	m_vertices_late.count = 0;
 	m_vertices_late.ptr = m_vertices_late.data[0].data();
 
+	m_occluders.count = 0;
+	m_mod_coverage.reset(App.game.size);
+
 	m_frame.vertex_count = 0;
 	m_frame.drawcall_count = 0;
 
@@ -775,9 +788,11 @@ void Context::presentFrame()
 
 	if (m_vertices_mod.count) {
 		m_command_buffer[m_frame_index].m_vertex_mod_count = m_vertices_mod.count;
+		m_command_buffer[m_frame_index].m_occluders = m_occluders;
 		m_frame.drawcall_count++;
 	}
 	option::Menu::instance().check();
+	win32::checkCursorLock();
 
 	ReleaseSemaphore(m_semaphore_cpu[m_frame_index], 1, NULL);
 	m_frame_index = (m_frame_index + 1) % (App.frame_latency + 1);
@@ -832,6 +847,46 @@ void Context::pushVertex(const GlideVertex* vertex, glm::vec2 fix, glm::ivec2 of
 	m_frame.vertex_count++;
 }
 
+bool Context::pushFlatQuad(glm::vec2 pos, glm::vec2 size, uint32_t color)
+{
+	if (!ISGLIDE3X())
+		return false;
+
+	if (m_vertices.count >= MAX_VERTICES - 4)
+		flushVertices();
+
+	// Flat fills need SAlpha_OneMinusSAlpha (glide blend 5 = pipeline index 3). While the
+	// blend state is locked it is already bound to 3, so no state switch is needed there.
+	const bool switch_blend = !m_blend_locked && m_current_blend_index != 3;
+	if (switch_blend) {
+		flushVertices();
+		m_command_buffer[m_frame_index].pushCommand(CommandType::SetBlendState, 3);
+	}
+
+	const glm::vec2 end = pos + size;
+	const glm::vec2 corners[4] = { { pos.x, pos.y }, { end.x, pos.y }, { end.x, end.y }, { pos.x, end.y } };
+
+	for (const auto& corner : corners) {
+		m_vertices.ptr->position = { glm::detail::toFloat16(corner.x), glm::detail::toFloat16(corner.y) };
+		m_vertices.ptr->tex_coord = { 0.0f, 0.0f };
+		m_vertices.ptr->color1 = 0xFFFFFFFF;
+		m_vertices.ptr->color2 = color;
+		m_vertices.ptr->tex_ids = { 0, 0 };
+		m_vertices.ptr->flags = { 0, 1, 1, 0 }; // untextured constant color, alpha from color2
+
+		m_vertices.ptr++;
+		m_vertices.count++;
+		m_frame.vertex_count++;
+	}
+
+	if (switch_blend) {
+		flushVertices();
+		m_command_buffer[m_frame_index].pushCommand(CommandType::SetBlendState, m_current_blend_index);
+	}
+
+	return true;
+}
+
 void Context::flushVertices()
 {
 	if (m_vertices.count == 0)
@@ -865,18 +920,77 @@ void Context::pushObject(const std::unique_ptr<Object>& object)
 {
 	const auto vertices = object->getVertices();
 
-	if (m_delay_push) {
-		memcpy(m_vertices_late.ptr, vertices, sizeof(VertexMod) * 4);
+	// Delaying a push is about draw order within the module pass, not about z-order against the
+	// game pass: a delayed object still belongs under any panel the game draws after it.
+	const uint16_t occluder_index = (uint16_t)m_occluders.count;
+	m_mod_coverage.mark(object->getPosition(), object->getSize());
 
+	VertexMod* dst = m_delay_push ? m_vertices_late.ptr : m_vertices_mod.ptr;
+	memcpy(dst, vertices, sizeof(VertexMod) * 4);
+	for (uint32_t i = 0; i < 4; i++)
+		dst[i].tex_ids.y = occluder_index;
+
+	if (m_delay_push) {
 		m_vertices_late.ptr += 4;
 		m_vertices_late.count += 4;
 	} else {
-		memcpy(m_vertices_mod.ptr, vertices, sizeof(VertexMod) * 4);
-
 		m_vertices_mod.ptr += 4;
 		m_vertices_mod.count += 4;
 	}
 	m_frame.vertex_count += 4;
+}
+
+void Context::addOccluder(glm::vec2 pos, glm::vec2 size, uint8_t alpha)
+{
+	if (!alpha || m_occluders.count == UINT16_MAX) // a module vertex holds the count in 16 bits
+		return;
+
+	// An occluder only ever attenuates module content pushed before it, so one covering none is
+	// dead weight.
+	if (!m_mod_coverage.overlaps(pos, size))
+		return;
+
+	// An opaque panel hides all of what is under it, which leaves nothing there for a later panel
+	// to be registered over.
+	if (alpha == 0xFF)
+		m_mod_coverage.clear(pos, size);
+
+	static bool overflow_reported = false;
+	if (m_occluders.count == MAX_OCCLUDERS && !overflow_reported) {
+		warn_log("HD text: a frame drew more than %d panels over text. The earliest ones no longer hide the text under them.", MAX_OCCLUDERS);
+		overflow_reported = true;
+	}
+
+	const glm::vec2 game_size = App.game.size;
+	const glm::vec2 end = pos + size;
+	const uint32_t slot = m_occluders.count % MAX_OCCLUDERS;
+
+	m_occluders.slots.rects[slot] = {
+		2.0f * pos.x / game_size.x - 1.0f,
+		1.0f - 2.0f * pos.y / game_size.y,
+		2.0f * end.x / game_size.x - 1.0f,
+		1.0f - 2.0f * end.y / game_size.y,
+	};
+	m_occluders.slots.attenuations[slot] = 1.0f - (float)alpha / 255.0f;
+	m_occluders.count++;
+}
+
+void Context::addPanelOccluders()
+{
+	if (App.game.screen != GameScreen::InGame || *d2::screen_shift == SCREENPANEL_NONE)
+		return;
+
+	// The game's own left/right panels are cell blits that go straight into the game vertex stream
+	// during this stage, so nothing registers them the way HDText::drawSolidRect registers the
+	// rectangles it intercepts. Without an occluder, module content pushed during World/Map/HUD -
+	// the automap stat lines third-party overlays draw down the screen edge, among others - keeps
+	// floating over a panel that natively covers it.
+	const glm::vec2 size = { (float)App.game.size.x / 2.0f, (float)App.game.size.y };
+
+	if (*d2::screen_shift & SCREENPANEL_LEFT)
+		addOccluder({ 0.0f, 0.0f }, size, 0xFF);
+	if (*d2::screen_shift & SCREENPANEL_RIGHT)
+		addOccluder({ size.x, 0.0f }, size, 0xFF);
 }
 
 void Context::appendDelayedObjects()

@@ -57,6 +57,28 @@ struct GameTexUpdate {
 	glm::vec<2, uint16_t> size = { 0, 0 };
 };
 
+#define MAX_OCCLUDERS 512 // a power of two, matching the ubo_Occluders arrays in mod.glsl
+
+// The solid rectangles in the game vertex stream, opaque or translucent, that module content lies
+// under: panel backgrounds, and whatever else the game or a third-party overlay fills in. The
+// module pass is composited after the whole game frame is resolved, so module content submitted
+// *before* one of these panels would otherwise draw on top of it. Each module vertex records how
+// many panels had been registered when it was pushed, and the module shader attenuates fragments
+// that fall inside a panel registered later than that.
+//
+// Panel number n of a frame lives in slot n % MAX_OCCLUDERS, so a frame with more panels than
+// slots keeps the ones registered last, which are the ones drawn on top.
+struct Occluders {
+	// std140 layout of ubo_Occluders
+	struct Slots {
+		glm::vec4 rects[MAX_OCCLUDERS] = {};    // clip space, matching the u_TextMask convention
+		float attenuations[MAX_OCCLUDERS] = {}; // 1.0 - panel alpha
+	};
+
+	uint32_t count = 0; // panels registered this frame, which can exceed MAX_OCCLUDERS
+	Slots slots;
+};
+
 struct HDTextMasking {
 	bool active = false;
 	bool masking = false;
@@ -82,6 +104,7 @@ class CommandBuffer {
 	uint8_t* m_tex_buffer = nullptr;
 	GameTexUpdate m_tex_update;
 	HDTextMasking m_hd_text_mask;
+	Occluders m_occluders;
 
 	friend class Context;
 

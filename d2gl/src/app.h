@@ -39,11 +39,11 @@ struct D2GLApp {
 	bool direct = false;
 
 	std::string menu_title = "D2GL";
-	std::string version_str = "1.3.3";
+	std::string version_str = "1.3.3.4";
 	std::string ini_file = "d2gl.ini";
 	std::string mpq_file = "d2gl.mpq";
 	std::string log_file = "d2gl.log";
-	std::string mxl_ver = "{mxl.version}";
+	std::string mxl_ver = "1.0.6";
 
 	Api api = Api::Glide;
 	std::unique_ptr<Context> context;
@@ -69,6 +69,7 @@ struct D2GLApp {
 		glm::uvec2 size = { 800, 600 };
 		glm::uvec2 size_save = { 800, 600 };
 		bool fullscreen = false;
+		bool borderless = false;
 		bool auto_minimize = false;
 		bool centered = true;
 		bool dark_mode = true;
@@ -93,9 +94,8 @@ struct D2GLApp {
 	} game;
 
 	struct {
-		bool locked = false;
-		glm::vec2 scale = { 1.0f, 1.0f };
-		glm::vec2 unscale = { 1.0f, 1.0f };
+		bool locked = false;   // the game should own the cursor
+		bool clipped = false;  // our ClipCursor rect is actually installed
 		bool unlock = false;
 	} cursor;
 
