@@ -684,7 +684,6 @@ void Context::onStageChange()
 			}
 
 			addPanelOccluders();
-			modules::HDText::drawFpsCounter();
 			if (ISGLIDE3X() && (App.bloom.active || App.lut.selected) && *d2::screen_shift != SCREENPANEL_BOTH) {
 				flushVertices();
 				m_command_buffer[m_frame_index].pushCommand(CommandType::PreFx, m_current_blend_index);
@@ -726,6 +725,8 @@ void Context::onStageChange()
 #ifdef _HDTEXT
 			modules::HDText::showSampleText();
 #endif
+			// MXL puts the counter on the control panel, which registers as an occluder: draw it after the whole UI
+			modules::HDText::drawFpsCounter();
 			flushVertices();
 			setVertexFlagW(10);
 			appendDelayedObjects();

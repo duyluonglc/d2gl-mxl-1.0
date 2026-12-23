@@ -370,3 +370,5 @@ FodyWeavers.xsd
 /d2gl.props
 !/d2gl/vendor/lib/Debug/
 !/d2gl/vendor/lib/Release/
+# local build output
+release/

@@ -9,6 +9,23 @@ Please don't just say it crashes. I can't do anything without additional informa
 If you want to report bug or crash please include details about your system (OS, hardware), what you doing when crash occured, are other mods included (like plugy, basemod etc), is crashing on both wrappers (glide, ddraw).  
 Also run game.exe with `-3dfx -log` it will create `d2gl.log` and attach this along with diablo2's log file like this `D2230410.txt`. It helps investigation.
 
+## MXL 1.0.6 (local build)
+
+Based on [GavinK88/d2gl-mxl-1.0](https://github.com/GavinK88/d2gl-mxl-1.0) 1.0.5, with:
+
+- [adam-poulton/d2gl](https://github.com/adam-poulton/d2gl) 1.3.3.4 merged in. Panels and filled rectangles now hide HD text drawn before them, so:
+  - item names (Alt) no longer show over the inventory and other panels;
+  - text no longer shows through Median XL's settings windows;
+  - the switches, dropdown arrows and OK button of the loot filter rule editor are visible again (they were drawn under the editor's background);
+  - the skill tooltip is drawn over the control panel.
+  
+  The same merge also brings a borderless window mode, the cursor staying locked in the window, and no stray click when the window loses focus.
+- [metalgrid/d2gl-mxl-1.0](https://github.com/metalgrid/d2gl-mxl-1.0): item names (Alt) follow motion prediction with HD text on.
+- The FPS counter is drawn after the whole UI. In MXL it sits on the control panel, which now hides HD text drawn before it.
+
+The panel and rectangle fixes apply to the Glide renderer (`-3dfx`); DDraw keeps the old behaviour.
+Built with Visual Studio 2022 Build Tools: `msbuild d2gl.sln /p:Configuration=Release /p:Platform=x86`, output in `bin\Release`.
+
 ## Features
 
 - In-Game Option Menu(`Ctrl+O`) to change settings on fly.
